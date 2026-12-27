@@ -1,0 +1,98 @@
+:root {
+  font-family: system-ui, -apple-system, sans-serif;
+  color: #17233b;
+  background: #f3f6fa;
+  font-size: 16px;
+  line-height: 1.5;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+button, input, select { font: inherit; }
+button, select, input { min-height: 2.75rem; }
+button { cursor: pointer; border: 1px solid #174b84; border-radius: .5rem; padding: .5rem .85rem; background: #174b84; color: white; font-weight: 650; }
+button:hover:not(:disabled) { background: #103a6c; }
+button:disabled { cursor: not-allowed; opacity: .65; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #da8c00; outline-offset: 2px; }
+input, select { border: 1px solid #79879a; border-radius: .4rem; background: white; color: #17233b; padding: .45rem .6rem; max-width: 100%; }
+input[type="checkbox"] { width: 1.25rem; min-height: 1.25rem; height: 1.25rem; accent-color: #174b84; }
+label { font-weight: 650; }
+h1, h2, h3, p { margin: 0 0 .75rem; }
+h1 { font-size: 1.6rem; line-height: 1.15; }
+h2 { font-size: 1.25rem; }
+h3 { font-size: 1.1rem; text-transform: capitalize; }
+.site-header { background: #14365e; color: #fff; padding: 1.2rem 1rem; }
+.header-inner { max-width: 92rem; margin: auto; display: flex; flex-wrap: wrap; gap: 1rem; justify-content: space-between; align-items: center; }
+.site-header p { margin: .25rem 0 0; color: #d3e2f5; }
+.header-controls { display: flex; align-items: center; gap: .5rem; }
+.container { max-width: 92rem; margin: 0 auto; padding: 1rem; }
+.navigation, .section-heading, .employee-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem; }
+.tabs { display: flex; flex-wrap: wrap; gap: .4rem; }
+.tabs button, .secondary { color: #174b84; background: white; }
+.tabs button.selected { background: #174b84; color: white; }
+.tabs button:hover:not(:disabled), .secondary:hover:not(:disabled) { background: #e4eef9; color: #103a6c; }
+.text-button { color: #174b84; border: 0; background: transparent; padding: .25rem; text-decoration: underline; }
+.text-button:hover:not(:disabled) { color: #103a6c; background: transparent; }
+.card { background: #fff; border: 1px solid #d6deea; border-radius: .75rem; padding: 1rem; margin: 1rem 0; box-shadow: 0 2px 6px #233c5910; }
+.login { max-width: 32rem; }
+.login form { display: grid; gap: .5rem; }
+.login button { justify-self: start; }
+.muted, .empty { color: #506078; }
+.messages p { padding: .65rem .8rem; border-radius: .4rem; margin: .75rem 0 0; }
+.error { background: #fff0ef; color: #842014; }
+.success { background: #e6f5eb; color: #135c31; }
+.inline-form { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; }
+.inline-form label { width: 100%; }
+.month-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: 1rem; }
+.status-control { display: flex; align-items: center; gap: .5rem; }
+.employee-list { display: grid; gap: .75rem; margin-top: 1rem; }
+.employee { border-top: 1px solid #d6deea; padding-top: .75rem; }
+.employee-name { font-weight: 700; overflow-wrap: anywhere; }
+.badge { border-radius: 2rem; background: #e9edf3; color: #36445a; padding: .12rem .55rem; font-size: .8rem; }
+.badge.positive { background: #d9f1e0; color: #165c30; }
+.link-row, .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; }
+.link-row input { flex: 1 1 18rem; min-width: 0; }
+.calendar { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: .25rem; }
+.weekday { text-align: center; color: #506078; font-size: .8rem; font-weight: 700; }
+.calendar-day { min-width: 0; min-height: 5rem; padding: .25rem; display: flex; flex-direction: column; align-items: center; gap: .1rem; color: #17233b; border-color: #b7c3d2; background: #f6f8fb; font-weight: 500; overflow-wrap: anywhere; }
+.calendar-day:hover:not(:disabled) { filter: brightness(.94); color: #17233b; }
+.calendar-day.weekend { border-bottom: 3px solid #7386a0; }
+.date-number { font-weight: 750; }
+.calendar-choice, .save-state { font-size: .68rem; line-height: 1.2; }
+.save-state { font-weight: 700; }
+.choice-can { background: #d9f2df; }
+.choice-if_necessary { background: #fff0bf; }
+.choice-cannot { background: #fbe0de; }
+.calendar-day:disabled, .disabled-day, .disabled-day .sticky-date { background: #e8ebef; color: #596575; }
+.calendar-day:disabled { opacity: 1; }
+.coverage { font-weight: 700; }
+.unsaved { background: #fff3cf; color: #624300; padding: .5rem; border-radius: .35rem; }
+.table-wrap { overflow: auto; max-height: 70vh; border: 1px solid #c9d2df; }
+table { border-collapse: separate; border-spacing: 0; min-width: 100%; font-size: .88rem; }
+th, td { padding: .45rem; border-right: 1px solid #d6deea; border-bottom: 1px solid #d6deea; text-align: left; vertical-align: middle; }
+thead th { position: sticky; top: 0; z-index: 2; background: #e8eff7; min-width: 7rem; }
+.sticky-date { position: sticky; left: 0; z-index: 1; min-width: 7rem; background: #fff; }
+thead .sticky-date { z-index: 3; background: #e8eff7; }
+tbody tr.weekend:not(.disabled-day) .sticky-date { background: #eef3fa; }
+tbody tr.unassigned .sticky-date { border-left: 4px solid #bc6b00; }
+.zero-available { color: #912719; background: #ffebe8; font-weight: 750; }
+.vote-cell { padding: 0; }
+.disabled-day .vote-cell, .disabled-day .zero-available { background: #e8ebef; }
+.vote-cell button { color: #17233b; background: transparent; border: 0; border-radius: 0; width: 100%; min-height: 3rem; text-align: left; font-weight: 500; }
+.vote-cell button:hover:not(:disabled) { background: #00000012; }
+.vote-cell button:disabled { opacity: 1; }
+.vote-cell.assigned { box-shadow: inset 0 0 0 3px #174b84; font-weight: 700; }
+.assignment-mark { font-weight: 800; }
+tfoot th, tfoot td { background: #edf2f8; font-weight: 700; }
+tfoot .sticky-date { background: #edf2f8; }
+.counts { white-space: nowrap; }
+.counts-key { margin-top: .5rem; font-size: .8rem; }
+.header-count { font-size: .78rem; font-weight: 500; }
+.vote-live:empty { display: none; }
+.planning-actions { justify-content: flex-end; }
+@media (min-width: 40rem) {
+  .container { padding: 1.5rem; }
+  .card { padding: 1.3rem; }
+  .calendar { gap: .5rem; }
+  .calendar-day { min-height: 6rem; padding: .5rem; }
+  .calendar-choice, .save-state { font-size: .8rem; }
+}
