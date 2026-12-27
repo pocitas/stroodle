@@ -1,0 +1,19 @@
+services:
+  stroodle:
+    build: .
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
+    expose:
+      - "8080"
+    volumes:
+      - stroodle-data:/data
+    networks:
+      - proxy-net
+    restart: unless-stopped
+
+volumes:
+  stroodle-data:
+
+networks:
+  proxy-net:
+    external: true
