@@ -12,6 +12,13 @@ Requires Go 1.25 or newer. Set a long admin password and start the server:
 ADMIN_PASSWORD='a-long-random-password' go run .
 ```
 
+In Windows CMD, use the same window for both commands:
+
+```cmd
+set "ADMIN_PASSWORD=a-long-random-password"
+go run .
+```
+
 Open `http://127.0.0.1:8080/admin.html` and sign in as `admin`. There is
 **no rate limiting on admin Basic authentication**: use a long password and
 consider limiting access or requests at the reverse proxy.
