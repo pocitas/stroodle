@@ -9,22 +9,26 @@ const fragment = location.hash.slice(1);
 const stored = key => { try { return sessionStorage.getItem(key) || ""; } catch { return ""; } };
 const store = (key, value) => { try { value ? sessionStorage.setItem(key, value) : sessionStorage.removeItem(key); } catch { /* Storage is optional. */ } };
 const decodeFragment = value => { try { return decodeURIComponent(value); } catch { return value; } };
-const initialToken = (!isAdmin && (fragment.startsWith("token=") ? new URLSearchParams(fragment).get("token") : decodeFragment(fragment))) || stored("shifts-voter-token");
+// Accepts a plain token, "token=…" or a whole voter link with the token after "#".
+const tokenFrom = value => {
+  const part = value.trim().replace(/^[^#]*#/, "");
+  return part.startsWith("token=") ? new URLSearchParams(part).get("token") : decodeFragment(part);
+};
+const initialToken = (!isAdmin && tokenFrom(fragment)) || stored("shifts-voter-token");
+const monthCookie = () => document.cookie.match(/(?:^|; )shifts-month=(\d{4}-\d{2})/)?.[1] || "";
 if (!isAdmin && fragment) {
   store("shifts-voter-token", initialToken);
   history.replaceState(null, "", location.pathname + location.search);
 }
 const state = {
   language: localStorageLanguage(), role: isAdmin ? "admin" : "voter", tokens: {voter: initialToken},
-  me: null, employees: [], months: [], month: "", overview: null, draft: {}, dirty: false,
+  me: null, employees: [], months: [], month: isAdmin ? monthCookie() : "", overview: null, tab: "planning", addingEmployee: false,
   busy: false, notice: "", error: "", loadVersion: 0
 };
-let voteQueue = Promise.resolve();
-let pendingVotes = 0;
-const voteVersions = new Map();
-const confirmedVotes = new Map();
-const voteStates = new Map();
-const liveVoteStatus = van.state("");
+// Cells being saved (key -> what was clicked) and voter days whose last save failed.
+const pending = new Map();
+const failed = new Set();
+let holidays = new Set();
 
 function localStorageLanguage() {
   try { const saved = localStorage.getItem("shifts-language"); return ["en", "cs"].includes(saved) ? saved : (navigator.language.toLowerCase().startsWith("cs") ? "cs" : "en"); }
@@ -47,6 +51,9 @@ const daysInMonth = month => {
   const count = date.getDate();
   return Array.from({length: count}, (_, i) => `${month}-${String(i + 1).padStart(2, "0")}`);
 };
+const isOffDay = day => [0, 6].includes(dateFromParts(day).getDay()) || holidays.has(day);
+const monthName = item => textMonth(item.month) + (item.deleted ? ` ${t("deletedSuffix")}` : "");
+const spinner = () => span({class: "spinner", role: "status", "aria-label": t("saving")});
 const choiceName = choice => t(choice || "noChoice");
 const statusName = status => ["draft", "open", "closed"].includes(status) ? t(status) : String(status);
 const btn = (text, onclick, props = {}) => button({type: "button", onclick, ...props}, text);
@@ -75,11 +82,41 @@ function showError(error) {
   state.notice = "";
 }
 function clearMessages() { state.error = ""; state.notice = ""; }
-function confirmDiscard() { return !state.dirty || window.confirm(t("discardConfirm")); }
-function focus(id) { if (id) document.getElementById(id)?.focus(); }
+function focus(id) { if (id) document.getElementById(id)?.focus({preventScroll: true}); }
 function render(focusId) {
+  if (isAdmin && state.month) document.cookie = `shifts-month=${state.month}; Max-Age=31536000; SameSite=Strict`;
+  const scrolled = root.querySelector(".table-wrap");
+  const left = scrolled?.scrollLeft, top = scrolled?.scrollTop;
   root.replaceChildren(app());
+  const table = root.querySelector(".table-wrap");
+  if (table && scrolled) { table.scrollLeft = left; table.scrollTop = top; }
   focus(focusId);
+}
+
+// Shows a spinner while saving. apply() changes the displayed value, so it runs only after the server confirmed it.
+async function save(key, clicked, focusId, request, apply) {
+  if (pending.has(key)) return;
+  const token = state.tokens.voter;
+  pending.set(key, clicked);
+  failed.delete(key);
+  clearMessages();
+  render(focusId);
+  try {
+    await request();
+    apply();
+  } catch (error) {
+    failed.add(key);
+    if (state.tokens.voter === token) showError(error);
+  }
+  pending.delete(key);
+  render(document.activeElement?.id || focusId);
+}
+
+async function loadHolidays() {
+  try {
+    const response = await fetch("./holidays.json");
+    holidays = new Set(Object.values(await response.json()).flat());
+  } catch (error) { console.warn("Could not load holidays.json", error); }
 }
 
 async function load() {
@@ -88,23 +125,24 @@ async function load() {
   clearMessages();
   render();
   try {
+    await loadHolidays();
     if (state.role === "voter") {
       const me = await api("/api/me");
       if (version !== state.loadVersion) return;
       state.me = me;
-      for (const month of me.months || []) {
-        for (const [day, choice] of Object.entries(month.votes || {})) confirmedVotes.set(`${state.tokens.voter}:${day}`, choice);
-      }
+      failed.clear();
     } else {
       const [employees, months] = await Promise.all([api("/api/admin/employees"), api("/api/admin/months")]);
       if (version !== state.loadVersion) return;
       state.employees = employees.employees || [];
       state.months = months.months || [];
-      if (!state.months.some(item => item.month === state.month)) state.month = state.months[0]?.month || "";
-      state.overview = state.month ? await api(`/api/admin/months/${encodeURIComponent(state.month)}/overview`) : null;
+      if (!state.months.some(item => item.month === state.month)) {
+        // Months are sorted by date with deleted ones last.
+        state.month = (state.months.findLast(item => !item.deleted) || state.months.at(-1))?.month || "";
+      }
+      const overview = state.month ? await api(`/api/admin/months/${encodeURIComponent(state.month)}/overview`) : null;
       if (version !== state.loadVersion) return;
-      state.draft = {...(state.overview?.assignments || {})};
-      state.dirty = false;
+      state.overview = overview;
     }
   } catch (error) {
     if (version === state.loadVersion) showError(error);
@@ -128,11 +166,11 @@ async function mutate(path, method, body, after, focusId) {
 }
 
 function signOut() {
-  if ((!confirmDiscard()) || (pendingVotes && !window.confirm(t("pendingConfirm")))) return;
+  if (pending.size && !window.confirm(t("pendingConfirm"))) return;
   ++state.loadVersion;
   state.tokens[state.role] = "";
   store(`shifts-${state.role}-token`, "");
-  state.me = null; state.overview = null; state.dirty = false; state.busy = false;
+  state.me = null; state.overview = null; state.busy = false;
   clearMessages(); render();
 }
 
@@ -143,48 +181,47 @@ function login() {
     p(t("tokenHint")),
     form({onsubmit: event => {
       event.preventDefault();
-      state.tokens[state.role] = tokenInput.value.trim();
+      state.tokens[state.role] = tokenFrom(tokenInput.value) || "";
       if (!state.tokens[state.role]) return;
       store(`shifts-${state.role}-token`, state.tokens[state.role]);
       load();
     }}, label({for: "token"}, t("token")), tokenInput, button({type: "submit"}, t("connect"))));
 }
 
+const voteKey = day => `${state.tokens.voter}:${day}`;
+const bulkKey = month => `${state.tokens.voter}:bulk:${month}`;
+const myMonth = month => state.me?.months?.find(item => item.month === month);
+
 function vote(month, day, choice) {
-  const key = `${state.tokens.voter}:${day}`;
-  const version = (voteVersions.get(key) || 0) + 1;
-  voteVersions.set(key, version);
-  voteStates.set(key, "saving");
-  pendingVotes++;
-  liveVoteStatus.val = t("saving");
-  month.votes ||= {};
-  month.votes[day] = choice;
-  clearMessages();
-  // Capture credentials: queued requests must not use a subsequently selected account.
-  const token = state.tokens.voter;
-  render(dayId(day));
-  voteQueue = voteQueue.then(async () => {
-    let response;
-    try {
-      response = await fetch("/api/vote", {
-        method: "PUT", headers: {Authorization: ["Bearer", token].join(" "), "Content-Type": "application/json"},
-        body: JSON.stringify({day, choice})
-      });
-      if (!response.ok) throw new Error(response.status === 401 || response.status === 403 ? "unauthorized" : "error");
-      confirmedVotes.set(key, choice);
-      if (voteVersions.get(key) === version) { voteStates.set(key, "saved"); liveVoteStatus.val = t("saved"); state.error = ""; }
-    } catch (error) {
-      if (voteVersions.get(key) === version) month.votes[day] = confirmedVotes.get(key) || "";
-      if (voteVersions.get(key) === version) voteStates.set(key, "saveFailed");
-      if (voteVersions.get(key) === version) liveVoteStatus.val = t("saveFailed");
-      if (state.tokens.voter === token) showError(error instanceof TypeError ? new Error("network") : error);
-    }
-    pendingVotes--;
-    if (state.role === "voter" && state.tokens.voter === token && state.me?.months?.includes(month)) {
-      const focused = document.activeElement?.id;
-      render(focused);
+  save(voteKey(day), choice, dayId(day), () => api("/api/vote", {method: "PUT", body: {day, choice}}), () => {
+    const item = myMonth(month);
+    if (item) (item.votes ||= {})[day] = choice;
+  });
+}
+
+// Sets every day of the month to one choice; "" clears the answers.
+function bulkVote(month, choice, focusId) {
+  save(bulkKey(month.month), choice, focusId, () => api("/api/vote/bulk", {method: "PUT", body: {month: month.month, choice}}), () => {
+    const item = myMonth(month.month);
+    if (!item) return;
+    for (const day of daysInMonth(item.month)) {
+      if ((item.disabled_days || []).includes(day)) continue;
+      (item.votes ||= {})[day] = choice;
+      failed.delete(voteKey(day));
     }
   });
+}
+
+function bulkButtons(month) {
+  const busy = pending.has(bulkKey(month.month)) || daysInMonth(month.month).some(day => pending.has(voteKey(day)));
+  const bulkButton = (text, id, choice, confirmation) => btn(t(text), () => {
+    const overwrites = Object.values(month.votes || {}).some(current => current && current !== choice);
+    if ((choice === "" || overwrites) && !window.confirm(t(confirmation))) return;
+    bulkVote(month, choice, id);
+  }, {id, class: "secondary", disabled: busy});
+  return div({class: "month-actions"},
+    bulkButton("bulkCannot", `bulk-${month.month}`, "cannot", "bulkConfirm"),
+    bulkButton("clearMonth", `clear-${month.month}`, "", "clearConfirm"));
 }
 
 function voterView() {
@@ -193,23 +230,23 @@ function voterView() {
   return div(
     h2(t("greeting", {name: state.me.name})),
     p({class: "muted"}, t("availabilityHint")),
-    p({class: "vote-live", role: "status"}, () => liveVoteStatus.val),
     months.length ? months.map(month => section({class: "card month", "aria-labelledby": `month-${month.month}`},
-      h3({id: `month-${month.month}`}, textMonth(month.month)),
+      div({class: "section-heading"}, h3({id: `month-${month.month}`}, textMonth(month.month)),
+        bulkButtons(month)),
       div({class: "calendar"}, ["weekdayMon", "weekdayTue", "weekdayWed", "weekdayThu", "weekdayFri", "weekdaySat", "weekdaySun"].map(key => div({class: "weekday", "aria-hidden": "true"}, t(key))),
         Array.from({length: (dateFromParts(`${month.month}-01`).getDay() + 6) % 7}, () => div({class: "calendar-blank", "aria-hidden": "true"})),
         daysInMonth(month.month).map(day => {
         const disabled = (month.disabled_days || []).includes(day);
         const selected = month.votes?.[day] || "";
-        const choices = ["", "can", "if_necessary", "cannot"];
-        const weekend = [0, 6].includes(dateFromParts(day).getDay());
-        const saveState = voteStates.get(`${state.tokens.voter}:${day}`);
-        return button({type: "button", id: dayId(day), disabled, class: `calendar-day choice-${selected || "none"}${weekend ? " weekend" : ""}`,
+        const choices = ["can", "if_necessary", "cannot"];
+        const saving = !disabled && (pending.has(voteKey(day)) || pending.has(bulkKey(month.month)));
+        return button({type: "button", id: dayId(day), disabled: disabled || saving, "aria-busy": String(saving),
+          class: `calendar-day choice-${selected || "none"}${isOffDay(day) ? " off-day" : ""}`,
           "aria-label": disabled ? `${textDate(day)}: ${t("disabled")}` : t("availabilityFor", {day: textDate(day), choice: choiceName(selected)}),
-          onclick: () => vote(month, day, choices[(choices.indexOf(selected) + 1) % choices.length])},
+          onclick: () => vote(month.month, day, choices[(choices.indexOf(selected) + 1) % choices.length])},
           span({class: "date-number"}, String(Number(day.slice(-2)))),
           span({class: "calendar-choice"}, disabled ? t("disabled") : choiceName(selected)),
-          saveState ? span({class: "save-state", "aria-live": "polite"}, t(saveState)) : null
+          saving ? spinner() : failed.has(voteKey(day)) ? span({class: "save-state"}, t("saveFailed")) : null
         );
       }))
     )) : p({class: "empty"}, t("noMonths"))
@@ -222,45 +259,61 @@ function voterLink(token) {
   return url.href;
 }
 
+async function reloadEmployees() {
+  state.employees = (await api("/api/admin/employees")).employees || [];
+  if (state.month) state.overview = await api(`/api/admin/months/${encodeURIComponent(state.month)}/overview`);
+}
+
+// A non-modal popover: the browser closes it on any click outside.
+function showLink(link, copied) {
+  document.querySelector(".link-popup")?.remove();
+  const popup = div({class: "link-popup", popover: "auto", role: "dialog", "aria-label": t(copied ? "copied" : "copyFailed")},
+    p(t(copied ? "copied" : "copyFailed")), p({class: "link-text"}, link));
+  popup.addEventListener("toggle", event => { if (event.newState === "closed") popup.remove(); });
+  document.body.append(popup);
+  popup.showPopover();
+}
+
 function employeeSection() {
-  const nameInput = input({id: "employee-name", required: true, maxlength: 200, autocomplete: "off"});
+  const nameInput = input({id: "employee-name", required: true, maxlength: 120, autocomplete: "off"});
   return section({class: "card", "aria-labelledby": "employees-title"},
-    h2({id: "employees-title"}, t("employees")),
-    form({class: "inline-form", onsubmit: event => {
+    div({class: "section-heading"}, h2({id: "employees-title"}, t("employees")),
+      btn("+", () => {
+        state.addingEmployee = !state.addingEmployee;
+        render(state.addingEmployee ? "employee-name" : "add-employee-toggle");
+      }, {id: "add-employee-toggle", class: "secondary add-toggle", title: t("addEmployee"), "aria-label": t("addEmployee"), "aria-expanded": String(state.addingEmployee)})),
+    state.addingEmployee ? form({class: "inline-form", onsubmit: event => {
       event.preventDefault();
       const name = nameInput.value.trim();
       if (!name) return;
       mutate("/api/admin/employees", "POST", {name}, async () => {
-        state.employees = (await api("/api/admin/employees")).employees || [];
-        if (state.month) state.overview = await api(`/api/admin/months/${encodeURIComponent(state.month)}/overview`);
-      }, "employee-name");
-    }}, label({for: "employee-name"}, t("employeeName")), nameInput, button({type: "submit"}, t("addEmployee"))),
+        state.addingEmployee = false;
+        await reloadEmployees();
+      }, "add-employee-toggle");
+    }}, label({for: "employee-name"}, t("employeeName")), nameInput, button({type: "submit"}, t("addEmployee"))) : null,
     state.employees.length ? div({class: "employee-list"}, state.employees.map(employee => {
       const id = idFor(employee.id);
-      const link = input({id: `link-${id}`, type: "text", readonly: true, value: voterLink(employee.token), "aria-label": t("voterLink", {name: employee.name})});
+      const path = `/api/admin/employees/${encodeURIComponent(employee.id)}`;
+      const url = voterLink(employee.token);
+      const link = input({class: "employee-link", type: "text", readonly: true, value: url, "aria-label": t("voterLink", {name: employee.name})});
       return div({class: "employee"},
         div({class: "employee-heading"}, span({class: "employee-name"}, employee.name), span({class: `badge ${employee.active ? "positive" : ""}`}, t(employee.active ? "active" : "inactive"))),
-        div({class: "link-row"}, link, btn(t("copyLink"), async () => {
-          try { await navigator.clipboard.writeText(link.value); state.notice = "copied"; state.error = ""; }
-          catch { state.notice = ""; state.error = "copyFailed"; link.select(); }
-          render(`link-${id}`);
-        }, {class: "secondary"})),
+        link,
         div({class: "actions"},
-          btn(t(employee.active ? "deactivate" : "activate"), () => {
-            if (employee.active && Object.entries(state.draft).some(([day, id]) =>
-              String(id) === String(employee.id) && String(state.overview?.assignments?.[day] ?? "") !== String(id))) {
-              state.error = "pendingEmployee"; state.notice = ""; render(`employee-toggle-${id}`); return;
-            }
-            mutate(`/api/admin/employees/${encodeURIComponent(employee.id)}`, "PATCH", {active: !employee.active}, async () => {
-            state.employees = (await api("/api/admin/employees")).employees || [];
-            if (state.month) state.overview = await api(`/api/admin/months/${encodeURIComponent(state.month)}/overview`);
-            }, `employee-toggle-${id}`);
-          }, {id: `employee-toggle-${id}`, class: "secondary"}),
+          btn(t("copyLink"), async () => {
+            let copied = true;
+            try { await navigator.clipboard.writeText(url); } catch { copied = false; }
+            showLink(url, copied);
+          }, {class: "secondary"}),
           btn(t("regenerate"), () => {
-            if (window.confirm(t("regenerateConfirm"))) mutate(`/api/admin/employees/${encodeURIComponent(employee.id)}/token`, "POST", undefined, async () => {
-              state.employees = (await api("/api/admin/employees")).employees || [];
-            }, `link-${id}`);
-          }, {class: "secondary"}))
+            if (window.confirm(t("regenerateConfirm"))) mutate(`${path}/token`, "POST", undefined, reloadEmployees, `regenerate-${id}`);
+          }, {id: `regenerate-${id}`, class: "secondary"}),
+          btn(t(employee.active ? "deactivate" : "activate"), () => {
+            mutate(path, "PATCH", {active: !employee.active}, reloadEmployees, `employee-toggle-${id}`);
+          }, {id: `employee-toggle-${id}`, class: "secondary"}),
+          btn(t("delete"), () => {
+            if (window.confirm(t("deleteEmployeeConfirm", {name: employee.name}))) mutate(path, "DELETE", undefined, reloadEmployees);
+          }, {class: "secondary danger"}))
       );
     })) : p({class: "empty"}, t("noEmployees"))
   );
@@ -268,110 +321,142 @@ function employeeSection() {
 
 async function selectMonth(month) {
   if (month === state.month) return;
-  if (!confirmDiscard()) { render("month-select"); return; }
-  state.month = month; state.dirty = false; state.overview = null;
+  state.month = month; state.overview = null;
   const version = ++state.loadVersion;
   state.busy = true; clearMessages(); render();
   try {
     const overview = await api(`/api/admin/months/${encodeURIComponent(month)}/overview`);
     if (version !== state.loadVersion) return;
-    state.overview = overview; state.draft = {...(overview.assignments || {})};
+    state.overview = overview;
   } catch (error) { if (version === state.loadVersion) showError(error); }
   finally { if (version === state.loadVersion) { state.busy = false; render("month-select"); } }
 }
 
-function monthSection() {
-  const newMonth = input({id: "new-month", type: "month", required: true});
-  return section({class: "card", "aria-labelledby": "months-title"},
-    h2({id: "months-title"}, t("months")),
-    form({class: "inline-form", onsubmit: event => {
-      event.preventDefault();
-      const month = newMonth.value;
-      if (!month || !confirmDiscard()) return;
-      mutate("/api/admin/months", "POST", {month}, async () => {
-        state.months = (await api("/api/admin/months")).months || [];
-        state.month = month;
-        state.overview = await api(`/api/admin/months/${encodeURIComponent(month)}/overview`);
-        state.draft = {...(state.overview.assignments || {})}; state.dirty = false;
-      }, "month-select");
-    }}, label({for: "new-month"}, t("newMonth")), newMonth, button({type: "submit"}, t("addMonth"))),
+const selectedMonth = () => state.months.find(item => item.month === state.month);
+
+async function reloadMonths() {
+  state.months = (await api("/api/admin/months")).months || [];
+}
+
+function statusControls() {
+  const item = selectedMonth();
+  if (!item || !state.overview) return null;
+  const path = `/api/admin/months/${encodeURIComponent(item.month)}`;
+  const [next, action] = {draft: ["open", "openVoting"], open: ["closed", "closeVoting"], closed: ["open", "reopenVoting"]}[state.overview.status];
+  const saving = pending.size > 0;
+  return div({class: "status-control"},
+    span({class: "badge"}, `${t("status")}: ${statusName(state.overview.status)}`),
+    item.deleted ? btn(t("restore"), () => mutate(path, "PATCH", {deleted: false}, reloadMonths, "delete-month"), {id: "delete-month"}) : [
+      btn(t(action), () => mutate(path, "PATCH", {status: next}, async () => {
+        state.overview.status = next;
+        await reloadMonths();
+      }, "status-button"), {id: "status-button", disabled: saving}),
+      btn(t("delete"), () => mutate(path, "PATCH", {deleted: true}, reloadMonths, "delete-month"), {id: "delete-month", class: "secondary danger", disabled: saving})
+    ]);
+}
+
+function monthControls() {
+  // A text field, because browsers with a month picker ignore placeholders.
+  const newMonth = input({id: "new-month", type: "text", required: true, placeholder: "YYYY-MM",
+    pattern: "\\d{4}-(0[1-9]|1[0-2])", title: "YYYY-MM", maxlength: 7, size: 9, autocomplete: "off"});
+  return div({class: "month-bar"},
     state.months.length ? div({class: "month-controls"},
       label({for: "month-select"}, t("selectMonth")),
       select({id: "month-select", value: state.month, onchange: event => selectMonth(event.target.value)},
-        state.months.map(item => option({value: item.month, selected: item.month === state.month}, `${textMonth(item.month)} — ${statusName(item.status)}`))),
-      state.overview ? div({class: "status-control"},
-        label({for: "status-select"}, t("status")),
-        select({id: "status-select", value: state.overview.status, onchange: event => {
-          const status = event.target.value;
-          if (!confirmDiscard()) { render("status-select"); return; }
-          mutate(`/api/admin/months/${encodeURIComponent(state.month)}`, "PATCH", {status}, () => {
-            state.overview.status = status;
-            state.draft = {...(state.overview.assignments || {})}; state.dirty = false;
-            const item = state.months.find(item => item.month === state.month);
-            if (item) item.status = status;
-          }, "status-select");
-        }}, (state.overview.status === "draft" ? ["draft", "open"] : ["open", "closed"])
-          .map(status => option({value: status, selected: status === state.overview.status}, t(status))))
-      ) : null
-    ) : p({class: "empty"}, t("noAdminMonths"))
+        state.months.map(item => option({value: item.month, selected: item.month === state.month}, `${monthName(item)} — ${statusName(item.status)}`))),
+      statusControls()
+    ) : p({class: "empty"}, t("noAdminMonths")),
+    form({class: "inline-form", onsubmit: event => {
+      event.preventDefault();
+      const month = newMonth.value;
+      if (!month) return;
+      if (state.months.some(item => item.month === month && item.deleted)) { state.error = "monthDeleted"; state.notice = ""; render(); return; }
+      mutate("/api/admin/months", "POST", {month}, async () => {
+        await reloadMonths();
+        state.month = month;
+        state.overview = await api(`/api/admin/months/${encodeURIComponent(month)}/overview`);
+      }, "month-select");
+    }}, label({for: "new-month"}, t("newMonth")), newMonth, button({type: "submit"}, t("addMonth")))
   );
 }
 
-function planningSection() {
+function planningTable() {
   const overview = state.overview;
   if (!overview) return null;
-  const selectedIds = new Set([...Object.values(state.draft), ...Object.values(overview.assignments || {})].map(String));
-  const employees = (overview.employees || []).filter(employee => employee.active || selectedIds.has(String(employee.id)));
-  const days = daysInMonth(overview.month);
+  const month = overview.month;
+  const path = `/api/admin/months/${encodeURIComponent(month)}`;
+  const deleted = selectedMonth()?.deleted;
+  const draft = overview.status === "draft";
+  const names = new Map((overview.employees || []).map(employee => [String(employee.id), employee.name]));
+  const assignedIds = new Set(Object.values(overview.assignments || {}).map(String));
+  const employees = (overview.employees || []).filter(employee => !employee.deleted && (employee.active || assignedIds.has(String(employee.id))));
+  const days = daysInMonth(month);
   const disabledDays = new Set(overview.disabled_days || []);
   const enabledDays = days.filter(day => !disabledDays.has(day));
-  const assignedCount = enabledDays.filter(day => state.draft[day] != null).length;
-  const zeroVotes = employees.filter(employee => !enabledDays.some(day => overview.votes?.[day]?.[employee.id]));
-  return section({class: "card", "aria-labelledby": "planning-title"},
-    div({class: "section-heading"}, h2({id: "planning-title"}, t("planning")), btn(t("exportCsv"), exportCsv, {class: "secondary"})),
+  const assignedCount = enabledDays.filter(day => overview.assignments?.[day] != null).length;
+  const zeroVotes = employees.filter(employee => !days.some(day => overview.votes?.[day]?.[employee.id]));
+  const dayKey = day => `assign:${month}:${day}`;
+  // The month may have been reloaded or switched while the request was running.
+  const update = change => { if (state.overview?.month === month) change(state.overview); };
+
+  const toggleDay = (day, value) => save(dayKey(day), "disabled", `disabled-${day}`,
+    () => api(`${path}/disabled`, {method: "PUT", body: {day, disabled: value}}),
+    () => update(current => {
+      const next = new Set(current.disabled_days || []);
+      value ? next.add(day) : next.delete(day);
+      current.disabled_days = [...next];
+    }));
+  const assign = (day, employeeId, cellId) => save(dayKey(day), cellId, cellId,
+    () => api(`${path}/assignments`, {method: "PUT", body: {day, employee_id: employeeId}}),
+    () => update(current => {
+      current.assignments ||= {};
+      if (employeeId) current.assignments[day] = employeeId; else delete current.assignments[day];
+    }));
+
+  return div(
+    div({class: "section-heading"}, p({class: "coverage"}, t("coverage", {assigned: assignedCount, total: enabledDays.length})),
+      btn(t("exportCsv"), exportCsv, {class: "secondary"})),
     p({class: "muted"}, t("planningHint")),
-    p({class: "coverage"}, t("coverage", {assigned: assignedCount, total: enabledDays.length})),
     p({class: "muted"}, `${t("zeroVotes")}: `, zeroVotes.length ? zeroVotes.map(employee => employee.name).join(", ") : t("none")),
-    state.dirty ? p({class: "unsaved"}, t("unsaved")) : null,
     div({class: "table-wrap"}, table(
-      thead(tr(th({scope: "col", class: "sticky-date"}, t("day")), th({scope: "col"}, t("disabled")), th({scope: "col"}, t("availableTotal")),
+      thead(tr(th({scope: "col", class: "sticky-date"}, t("day")), draft ? th({scope: "col", class: "narrow"}, t("disabled")) : null,
+        th({scope: "col"}, t("assigned")), th({scope: "col", class: "narrow"}, t("available")),
         employees.map(employee => th({scope: "col"}, employee.name, employee.active ? "" : t("inactiveSuffix"),
-          div({class: "header-count"}, `${t("assigned")}: ${enabledDays.filter(day => String(state.draft[day] ?? "") === String(employee.id)).length}`))))),
+          div({class: "header-count"}, `${t("assigned")}: ${enabledDays.filter(day => String(overview.assignments?.[day] ?? "") === String(employee.id)).length}`))))),
       tbody(days.map(day => {
         const disabled = disabledDays.has(day);
-        const assignment = state.draft[day] == null ? "" : String(state.draft[day]);
+        const assignment = overview.assignments?.[day] == null ? "" : String(overview.assignments[day]);
         const responses = overview.votes?.[day] || {};
-        const available = employees.filter(employee => ["can", "if_necessary"].includes(responses[employee.id])).length;
-        const weekend = [0, 6].includes(dateFromParts(day).getDay());
-        return tr({class: `${disabled ? "disabled-day" : ""} ${weekend ? "weekend" : ""} ${!disabled && !assignment ? "unassigned" : ""}`},
-          th({scope: "row", class: "sticky-date"}, textDate(day)),
-          td(input({id: `disabled-${day}`, type: "checkbox", checked: disabled, disabled: overview.status !== "draft", "aria-label": t(disabled ? "enableDay" : "disableDay", {day: textDate(day)}), onchange: event => {
-            const value = event.target.checked;
-            mutate(`/api/admin/months/${encodeURIComponent(state.month)}/disabled`, "PUT", {day, disabled: value}, () => {
-              const days = new Set(overview.disabled_days || []);
-              value ? days.add(day) : days.delete(day);
-              overview.disabled_days = [...days];
-            }, `disabled-${day}`);
-          }})),
-          td({class: !disabled && available === 0 ? "zero-available" : "", title: !disabled && available === 0 ? t("zeroAvailable") : ""}, disabled ? "—" : String(available)),
+        const willing = employees.filter(employee => ["can", "if_necessary"].includes(responses[employee.id])).length;
+        const available = Math.max(0, willing - (assignment ? 1 : 0));
+        const missing = !disabled && !assignment && available === 0;
+        const clicked = pending.get(dayKey(day));
+        return tr({class: `${disabled ? "disabled-day" : ""} ${isOffDay(day) ? "off-day" : ""} ${!disabled && !assignment ? "unassigned" : ""}`},
+          th({scope: "row", class: "sticky-date"}, span({class: "day-text"}, textDate(day))),
+          draft ? td({class: "narrow"}, input({id: `disabled-${day}`, type: "checkbox", checked: disabled, disabled: deleted || clicked != null,
+            "aria-label": t(disabled ? "enableDay" : "disableDay", {day: textDate(day)}), onchange: event => toggleDay(day, event.target.checked)}),
+            clicked === "disabled" ? spinner() : null) : null,
+          td(disabled ? "—" : names.get(assignment) || "—"),
+          td({class: `narrow${missing ? " zero-available" : ""}`, title: missing ? t("zeroAvailable") : ""}, disabled ? "—" : String(available)),
           employees.map(employee => {
             const choice = responses[employee.id] || "";
             const assigned = assignment === String(employee.id);
             const cellId = `assignment-${day}-${idFor(employee.id)}`;
             return td({class: `vote-cell choice-${choice || "none"}${assigned ? " assigned" : ""}`},
-              button({type: "button", id: cellId, disabled: disabled || overview.status !== "closed" || (!employee.active && !assigned),
+              button({type: "button", id: cellId, "aria-busy": String(clicked === cellId),
+                disabled: deleted || disabled || clicked != null || overview.status !== "closed" || (!employee.active && !assigned),
                 "aria-pressed": assigned ? "true" : "false",
                 "aria-label": t("cell", {day: textDate(day), name: employee.name, choice: choiceName(choice), assigned: assigned ? t("assignedSuffix") : ""}) + (assigned && choice === "cannot" ? `. ${t("conflict")}` : ""),
                 onclick: () => {
-            if (!assigned && choice === "cannot" && !window.confirm(t("cannotConfirm", {name: employee.name, day: textDate(day)}))) return;
-            if (assigned) delete state.draft[day]; else state.draft[day] = employee.id;
-            state.dirty = JSON.stringify(sortedAssignments(state.draft)) !== JSON.stringify(sortedAssignments(overview.assignments || {}));
-            render(cellId);
-          }}, choiceName(choice), assigned ? span({class: "assignment-mark", title: choice === "cannot" ? t("conflict") : t("assigned")}, choice === "cannot" ? " ⚠" : " ✓") : null));
+                  if (!assigned && choice === "cannot" && !window.confirm(t("cannotConfirm", {name: employee.name, day: textDate(day)}))) return;
+                  assign(day, assigned ? 0 : employee.id, cellId);
+                }}, choiceName(choice),
+                assigned ? span({class: "assignment-mark", title: choice === "cannot" ? t("conflict") : t("assigned")}, choice === "cannot" ? " ⚠" : " ✓") : null,
+                clicked === cellId ? spinner() : null));
           })
         );
       })),
-      tfoot(tr(th({scope: "row", class: "sticky-date"}, t("assigned")), td(""), td(""),
+      tfoot(tr(th({scope: "row", class: "sticky-date"}, t("assigned")), draft ? td("") : null, td(""), td(""),
         employees.map(employee => {
           const counts = {can: 0, ifNecessary: 0, cannot: 0, assigned: 0};
           for (const day of enabledDays) {
@@ -379,22 +464,17 @@ function planningSection() {
             if (choice === "can") counts.can++;
             if (choice === "if_necessary") counts.ifNecessary++;
             if (choice === "cannot") counts.cannot++;
-            if (String(state.draft[day] ?? "") === String(employee.id)) counts.assigned++;
+            if (String(overview.assignments?.[day] ?? "") === String(employee.id)) counts.assigned++;
           }
           return td({class: "counts", "aria-label": t("counts", counts)}, `${counts.can} / ${counts.ifNecessary} / ${counts.cannot} / ${counts.assigned}`);
         })))
-    )), p({class: "muted counts-key"}, t("counts", {can: "●", ifNecessary: "●", cannot: "●", assigned: "●"})),
-    div({class: "actions planning-actions"}, btn(t("saveAssignments"), () => {
-      const assignments = {...state.draft};
-      mutate(`/api/admin/months/${encodeURIComponent(state.month)}/assignments`, "PUT", {assignments}, () => {
-        overview.assignments = {...assignments}; state.dirty = false;
-      }, "save-assignments");
-    }, {id: "save-assignments", disabled: !state.dirty || overview.status !== "closed"}))
+    )), p({class: "muted counts-key"}, t("counts", {can: "●", ifNecessary: "●", cannot: "●", assigned: "●"}))
   );
 }
 
-function sortedAssignments(assignments) {
-  return Object.fromEntries(Object.entries(assignments).sort(([a], [b]) => a.localeCompare(b)).map(([day, id]) => [day, String(id)]));
+function planningSection() {
+  return section({class: "card", "aria-labelledby": "planning-title"},
+    h2({id: "planning-title"}, t("planning")), monthControls(), planningTable());
 }
 
 async function exportCsv() {
@@ -409,7 +489,11 @@ async function exportCsv() {
 }
 
 function adminView() {
-  return div({class: "admin-layout"}, monthSection(), planningSection(), employeeSection());
+  return div({class: "admin-layout"},
+    div({class: "tabs", role: "tablist"}, ["planning", "employees"].map(tab => btn(t(tab), () => {
+      state.tab = tab; clearMessages(); render(`tab-${tab}`);
+    }, {id: `tab-${tab}`, role: "tab", "aria-selected": String(state.tab === tab), class: state.tab === tab ? "selected" : ""}))),
+    div({role: "tabpanel", "aria-labelledby": `tab-${state.tab}`}, state.tab === "planning" ? planningSection() : employeeSection()));
 }
 
 function app() {
@@ -431,7 +515,7 @@ function app() {
       div({class: "navigation"}, span({class: "page-label"}, t(isAdmin ? "admin" : "voter")),
         !isAdmin && state.tokens.voter ? btn(t("signOut"), signOut, {class: "text-button", disabled: state.busy}) : null),
       div({class: "messages", "aria-live": "polite", "aria-atomic": "true"},
-        state.error ? p({class: "error", role: "alert"}, t(state.error), " ", btn(t("retry"), () => { if (confirmDiscard()) load(); }, {class: "text-button"})) : null,
+        state.error ? p({class: "error", role: "alert"}, t(state.error), " ", btn(t("retry"), () => load(), {class: "text-button"})) : null,
         state.notice ? p({class: "success"}, t(state.notice)) : null),
       state.busy ? p({role: "status"}, t("loading")) :
         !isAdmin && !state.tokens.voter ? login() :
@@ -441,7 +525,7 @@ function app() {
 }
 
 window.addEventListener("beforeunload", event => {
-  if (state.dirty || pendingVotes) { event.preventDefault(); event.returnValue = ""; }
+  if (pending.size) { event.preventDefault(); event.returnValue = ""; }
 });
 document.documentElement.lang = state.language;
 document.title = t("title");

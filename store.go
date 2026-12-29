@@ -75,7 +75,29 @@ func openStore(path string) (*store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("initialize SQLite schema: %w", err)
 	}
+	if err := addDeletedColumns(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("upgrade SQLite schema: %w", err)
+	}
 	return &store{db: db}, nil
+}
+
+// Deleting only marks rows, so the history of votes and assignments survives.
+// The column is added here so that existing databases are upgraded too.
+func addDeletedColumns(ctx context.Context, db *sql.DB) error {
+	for _, table := range []string{"employees", "months"} {
+		var found int
+		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info(?) WHERE name = 'deleted'", table).Scan(&found); err != nil {
+			return err
+		}
+		if found > 0 {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1))"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *store) close() error {
@@ -118,8 +140,9 @@ CREATE INDEX IF NOT EXISTS votes_by_day ON votes(day);
 CREATE INDEX IF NOT EXISTS assignments_by_day ON assignments(day);
 `
 
+// 64 bits keep links short (11 characters) and are still infeasible to guess online.
 func newToken() (string, error) {
-	buf := make([]byte, 32)
+	buf := make([]byte, 8)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
@@ -154,6 +177,7 @@ func (s *store) employeeByToken(ctx context.Context, token string) (int64, error
 
 func (s *store) monthExists(ctx context.Context, month string) (string, error) {
 	var status string
+	// Deleted months stay readable; handlers that modify a month check the flag.
 	err := s.db.QueryRowContext(ctx, "SELECT status FROM months WHERE month = ?", month).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", errNotFound

@@ -122,8 +122,8 @@ func TestAdminAuthenticationAndSecurityHeaders(t *testing.T) {
 	}
 	e := createEmployee(t, a, "Unique")
 	rawToken, err := base64.RawURLEncoding.DecodeString(e.Token)
-	if err != nil || len(rawToken) < 16 {
-		t.Fatalf("employee token does not have 128 bits of entropy: %v", err)
+	if err != nil || len(rawToken) < 8 {
+		t.Fatalf("employee token does not have 64 bits of entropy: %v", err)
 	}
 	duplicate := adminRequest(a, http.MethodPost, "/api/admin/employees", `{"name":"Unique"}`)
 	if duplicate.Code != http.StatusConflict {
@@ -180,7 +180,7 @@ func TestDisabledAssignmentInvariants(t *testing.T) {
 	}
 	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-05", `{"status":"open"}`)
 	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-05", `{"status":"closed"}`)
-	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-05/assignments", `{"assignments":{"2027-05-04":`+mustJSON(t, e.ID)+`}}`)
+	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-05/assignments", `{"day":"2027-05-04","employee_id":`+mustJSON(t, e.ID)+`}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("assignment on disabled day accepted: %d %s", rec.Code, rec.Body.String())
 	}
@@ -266,7 +266,7 @@ func TestClosedAssignmentsAtomicAndInactiveRetention(t *testing.T) {
 		t.Fatalf("create month: %d %s", rec.Code, rec.Body.String())
 	}
 	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-03", `{"status":"open"}`)
-	rec := adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"assignments":{"2027-03-01":1}}`)
+	rec := adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"day":"2027-03-01","employee_id":1}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("assign in open month: %d %s", rec.Code, rec.Body.String())
 	}
@@ -275,24 +275,24 @@ func TestClosedAssignmentsAtomicAndInactiveRetention(t *testing.T) {
 		t.Fatalf("vote before planning: %d %s", rec.Code, rec.Body.String())
 	}
 	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-03", `{"status":"closed"}`)
-	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"assignments":{"2027-03-01":`+mustJSON(t, employee.ID)+`}}`)
+	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"day":"2027-03-01","employee_id":`+mustJSON(t, employee.ID)+`}`)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("assign active employee: %d %s", rec.Code, rec.Body.String())
 	}
 	if _, err := a.store.db.Exec("UPDATE employees SET active = 0 WHERE id = ?", employee.ID); err != nil {
 		t.Fatal(err)
 	}
-	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"assignments":{"2027-03-01":`+mustJSON(t, employee.ID)+`,"2027-03-02":`+mustJSON(t, employee.ID)+`}}`)
+	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"day":"2027-03-02","employee_id":`+mustJSON(t, employee.ID)+`}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("new assignment to inactive employee: %d %s", rec.Code, rec.Body.String())
 	}
 	assertAssignment(t, a, "2027-03-01", employee.ID)
-	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"assignments":{"2027-03-01":`+mustJSON(t, employee.ID)+`,"2027-03-02":99999}}`)
+	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"day":"2027-03-01","employee_id":99999}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid replacement: %d %s", rec.Code, rec.Body.String())
 	}
 	assertAssignment(t, a, "2027-03-01", employee.ID)
-	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"assignments":{"2027-03-01":`+mustJSON(t, employee.ID)+`}}`)
+	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"day":"2027-03-01","employee_id":`+mustJSON(t, employee.ID)+`}`)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("retain inactive assignment explicitly: %d %s", rec.Code, rec.Body.String())
 	}
@@ -313,21 +313,21 @@ func TestClosedAssignmentsAtomicAndInactiveRetention(t *testing.T) {
 	if !foundInactive || overview.Votes["2027-03-01"][employee.ID] != "cannot" {
 		t.Fatalf("inactive assignee or their vote missing from overview: %s", rec.Body.String())
 	}
-	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"assignments":{}}`)
+	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"day":"2027-03-01","employee_id":0}`)
 	if rec.Code != http.StatusNoContent {
-		t.Fatalf("remove omitted assignment: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("remove assignment:  %d %s", rec.Code, rec.Body.String())
 	}
 	assertNoAssignment(t, a, "2027-03-01")
 	if _, err := a.store.db.Exec("UPDATE employees SET active = 1 WHERE id = ?", employee.ID); err != nil {
 		t.Fatal(err)
 	}
-	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"assignments":{"2027-03-03":`+mustJSON(t, employee.ID)+`}}`)
+	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"day":"2027-03-03","employee_id":`+mustJSON(t, employee.ID)+`}`)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("assign before reopening: %d %s", rec.Code, rec.Body.String())
 	}
 	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-03", `{"status":"open"}`)
 	assertAssignment(t, a, "2027-03-03", employee.ID)
-	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"assignments":{"2027-03-01":`+mustJSON(t, employee.ID)+`}}`)
+	rec = adminRequest(a, http.MethodPut, "/api/admin/months/2027-03/assignments", `{"day":"2027-03-01","employee_id":`+mustJSON(t, employee.ID)+`}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("assignment while reopened: %d %s", rec.Code, rec.Body.String())
 	}
@@ -344,7 +344,7 @@ func TestCSVExportBOMDisabledDaysAndFormulaProtection(t *testing.T) {
 	adminRequest(a, http.MethodPut, "/api/admin/months/2027-04/disabled", `{"day":"2027-04-02","disabled":true}`)
 	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-04", `{"status":"open"}`)
 	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-04", `{"status":"closed"}`)
-	rec := adminRequest(a, http.MethodPut, "/api/admin/months/2027-04/assignments", `{"assignments":{"2027-04-01":`+mustJSON(t, e.ID)+`}}`)
+	rec := adminRequest(a, http.MethodPut, "/api/admin/months/2027-04/assignments", `{"day":"2027-04-01","employee_id":`+mustJSON(t, e.ID)+`}`)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("assign before export: %d %s", rec.Code, rec.Body.String())
 	}
@@ -357,7 +357,7 @@ func TestCSVExportBOMDisabledDaysAndFormulaProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows[0]) != 3 || rows[0][1] != "'=SUM(1,1)" || rows[0][2] != "assigned" {
+	if len(rows[0]) != 3 || rows[0][1] != "assigned" || rows[0][2] != "'=SUM(1,1)" {
 		t.Fatalf("wrong employee columns or assigned column: %v", rows[0])
 	}
 	seenDisabled := false
@@ -369,7 +369,7 @@ func TestCSVExportBOMDisabledDaysAndFormulaProtection(t *testing.T) {
 			}
 		}
 		if row[0] == "2027-04-01" {
-			if row[1] != "" || row[2] != "'=SUM(1,1)" {
+			if row[1] != "'=SUM(1,1)" || row[2] != "" {
 				t.Fatalf("unsafe or incorrect export row: %v", row)
 			}
 		}
@@ -392,6 +392,101 @@ func TestCSVIncludesEnabledDaysWithNoEmployees(t *testing.T) {
 	}
 	if len(rows) != 30+1 || len(rows[0]) != 2 || rows[0][0] != "day" || rows[0][1] != "assigned" {
 		t.Fatalf("export should include one row per enabled day, even without employees: %v", rows)
+	}
+}
+
+func TestSoftDelete(t *testing.T) {
+	a := newTestApp(t)
+	e := createEmployee(t, a, "Ada")
+	token := "Bearer " + e.Token
+	adminRequest(a, http.MethodPost, "/api/admin/months", `{"month":"2027-07"}`)
+	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-07", `{"status":"open"}`)
+
+	if rec := adminRequest(a, http.MethodPatch, "/api/admin/months/2027-07", `{"deleted":true}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete month: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := a.request(http.MethodGet, "/api/me", "", token); !strings.Contains(rec.Body.String(), `"months":[]`) {
+		t.Fatalf("deleted month visible to voter: %s", rec.Body.String())
+	}
+	if rec := a.request(http.MethodPut, "/api/vote", `{"day":"2027-07-01","choice":"can"}`, token); rec.Code != http.StatusNotFound {
+		t.Fatalf("vote in deleted month: %d", rec.Code)
+	}
+	if rec := adminRequest(a, http.MethodPatch, "/api/admin/months/2027-07", `{"status":"closed"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("status change of deleted month: %d", rec.Code)
+	}
+	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-07", `{"deleted":false}`)
+	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-07", `{"status":"closed"}`)
+	body := `{"day":"2027-07-01","employee_id":` + mustJSON(t, e.ID) + `}`
+	if rec := adminRequest(a, http.MethodPut, "/api/admin/months/2027-07/assignments", body); rec.Code != http.StatusNoContent {
+		t.Fatalf("assign in restored month: %d %s", rec.Code, rec.Body.String())
+	}
+
+	path := "/api/admin/employees/" + mustJSON(t, e.ID)
+	if rec := adminRequest(a, http.MethodDelete, path, ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete employee: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := adminRequest(a, http.MethodGet, "/api/admin/employees", ""); !strings.Contains(rec.Body.String(), `"employees":[]`) {
+		t.Fatalf("deleted employee listed: %s", rec.Body.String())
+	}
+	if rec := a.request(http.MethodGet, "/api/me", "", token); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("deleted employee link works: %d", rec.Code)
+	}
+	if rec := adminRequest(a, http.MethodPatch, path, `{"active":true}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("deleted employee reactivated: %d", rec.Code)
+	}
+	createEmployee(t, a, "Ada")
+	rec := adminRequest(a, http.MethodGet, "/api/admin/months/2027-07/export", "")
+	if !strings.Contains(rec.Body.String(), "day,assigned,Ada\n2027-07-01,Ada (deleted #") {
+		t.Fatalf("history of deleted employee lost: %s", rec.Body.String())
+	}
+}
+
+func TestBulkVoteSkipsDisabledDays(t *testing.T) {
+	a := newTestApp(t)
+	token := "Bearer " + createEmployee(t, a, "Ada").Token
+	adminRequest(a, http.MethodPost, "/api/admin/months", `{"month":"2027-02"}`)
+	adminRequest(a, http.MethodPut, "/api/admin/months/2027-02/disabled", `{"day":"2027-02-01","disabled":true}`)
+	if rec := a.request(http.MethodPut, "/api/vote/bulk", `{"month":"2027-02","choice":"cannot"}`, token); rec.Code != http.StatusConflict {
+		t.Fatalf("bulk vote in draft month: %d", rec.Code)
+	}
+	adminRequest(a, http.MethodPatch, "/api/admin/months/2027-02", `{"status":"open"}`)
+	a.request(http.MethodPut, "/api/vote", `{"day":"2027-02-02","choice":"can"}`, token)
+	if rec := a.request(http.MethodPut, "/api/vote/bulk", `{"month":"2027-02","choice":"cannot"}`, token); rec.Code != http.StatusNoContent {
+		t.Fatalf("bulk vote: %d %s", rec.Code, rec.Body.String())
+	}
+	var total, cannot int
+	if err := a.store.db.QueryRow("SELECT count(*), sum(choice = 'cannot') FROM votes").Scan(&total, &cannot); err != nil {
+		t.Fatal(err)
+	}
+	if total != 27 || cannot != 27 {
+		t.Fatalf("votes after bulk = %d, unavailable = %d, want 27", total, cannot)
+	}
+	if rec := a.request(http.MethodPut, "/api/vote/bulk", `{"month":"2027-02","choice":""}`, token); rec.Code != http.StatusNoContent {
+		t.Fatalf("clear month: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := a.store.db.QueryRow("SELECT count(*) FROM votes").Scan(&total); err != nil {
+		t.Fatal(err)
+	}
+	if total != 0 {
+		t.Fatalf("votes after clear = %d, want 0", total)
+	}
+}
+
+func TestHolidaysFile(t *testing.T) {
+	data, err := embeddedWeb.ReadFile("web/holidays.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var years map[string][]string
+	if err := json.Unmarshal(data, &years); err != nil {
+		t.Fatal(err)
+	}
+	for year, days := range years {
+		for _, day := range days {
+			if len(day) < 7 || !strings.HasPrefix(day, year+"-") || !validDay(day, day[:7]) {
+				t.Errorf("invalid holiday %q in year %s", day, year)
+			}
+		}
 	}
 }
 

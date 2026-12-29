@@ -34,12 +34,15 @@ func newServer(s *store, web fs.FS, username, password string) http.Handler {
 	mux.HandleFunc("/api/me", allowOnly(app.handleMe, http.MethodGet))
 	mux.HandleFunc("PUT /api/vote", app.handleVote)
 	mux.HandleFunc("/api/vote", allowOnly(app.handleVote, http.MethodPut))
+	mux.HandleFunc("PUT /api/vote/bulk", app.handleBulkVote)
+	mux.HandleFunc("/api/vote/bulk", allowOnly(app.handleBulkVote, http.MethodPut))
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("GET /api/admin/employees", app.handleEmployees)
 	adminMux.HandleFunc("POST /api/admin/employees", app.handleEmployees)
 	adminMux.HandleFunc("/api/admin/employees", allowOnly(app.handleEmployees, http.MethodGet, http.MethodPost))
 	adminMux.HandleFunc("PATCH /api/admin/employees/{id}", app.handleEmployee)
-	adminMux.HandleFunc("/api/admin/employees/{id}", allowOnly(app.handleEmployee, http.MethodPatch))
+	adminMux.HandleFunc("DELETE /api/admin/employees/{id}", app.handleEmployee)
+	adminMux.HandleFunc("/api/admin/employees/{id}", allowOnly(app.handleEmployee, http.MethodPatch, http.MethodDelete))
 	adminMux.HandleFunc("POST /api/admin/employees/{id}/token", app.handleEmployeeToken)
 	adminMux.HandleFunc("/api/admin/employees/{id}/token", allowOnly(app.handleEmployeeToken, http.MethodPost))
 	adminMux.HandleFunc("GET /api/admin/months", app.handleMonths)
@@ -271,7 +274,7 @@ func (s *server) handleMe(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "valid employee authorization required")
 		return
 	}
-	rows, err := s.store.db.QueryContext(r.Context(), "SELECT month FROM months WHERE status = 'open' ORDER BY month")
+	rows, err := s.store.db.QueryContext(r.Context(), "SELECT month FROM months WHERE status = 'open' AND deleted = 0 ORDER BY month")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load months")
 		return
@@ -370,7 +373,7 @@ func (s *server) handleVote(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	var status string
-	if err := tx.QueryRowContext(r.Context(), "SELECT status FROM months WHERE month = ?", month).Scan(&status); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRowContext(r.Context(), "SELECT status FROM months WHERE month = ? AND deleted = 0", month).Scan(&status); errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "month not found")
 		return
 	} else if err != nil {
@@ -407,6 +410,68 @@ func (s *server) handleVote(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// handleBulkVote marks every enabled day of an open month as unavailable,
+// or with an empty choice removes all answers in the month.
+func (s *server) handleBulkVote(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut {
+		methodNotAllowed(w, http.MethodPut)
+		return
+	}
+	id, err := s.authenticateEmployee(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "valid employee authorization required")
+		return
+	}
+	var req struct {
+		Month  string  `json:"month"`
+		Choice *string `json:"choice"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil || !validMonth(req.Month) ||
+		req.Choice == nil || (*req.Choice != "" && *req.Choice != "cannot") {
+		writeError(w, http.StatusBadRequest, "invalid month or choice")
+		return
+	}
+	tx, err := s.store.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not save votes")
+		return
+	}
+	defer tx.Rollback()
+	var status string
+	if err := tx.QueryRowContext(r.Context(), "SELECT status FROM months WHERE month = ? AND deleted = 0", req.Month).Scan(&status); errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "month not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not save votes")
+		return
+	}
+	if status != "open" {
+		writeError(w, http.StatusConflict, "month is closed")
+		return
+	}
+	first, _ := time.Parse("2006-01", req.Month)
+	if *req.Choice == "" {
+		if _, err := tx.ExecContext(r.Context(), "DELETE FROM votes WHERE employee_id = ? AND month = ?", id, req.Month); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not save votes")
+			return
+		}
+	}
+	for date := first; *req.Choice == "cannot" && date.Month() == first.Month(); date = date.AddDate(0, 0, 1) {
+		day := date.Format("2006-01-02")
+		if _, err := tx.ExecContext(r.Context(), `INSERT INTO votes(employee_id, month, day, choice)
+			SELECT ?, ?, ?, 'cannot' WHERE NOT EXISTS (SELECT 1 FROM disabled_days WHERE month = ? AND day = ?)
+			ON CONFLICT(employee_id, day) DO UPDATE SET choice = excluded.choice`, id, req.Month, day, req.Month, day); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not save votes")
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not save votes")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 type employee struct {
 	ID     int64  `json:"id"`
 	Name   string `json:"name"`
@@ -417,7 +482,7 @@ type employee struct {
 func (s *server) handleEmployees(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		rows, err := s.store.db.QueryContext(r.Context(), "SELECT id, name, active, token FROM employees ORDER BY name, id")
+		rows, err := s.store.db.QueryContext(r.Context(), "SELECT id, name, active, token FROM employees WHERE deleted = 0 ORDER BY name, id")
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not load employees")
 			return
@@ -477,14 +542,22 @@ func (s *server) handleEmployee(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid employee id")
 		return
 	}
-	var req struct {
-		Active *bool `json:"active"`
+	var result sql.Result
+	if r.Method == http.MethodDelete {
+		// Renaming frees the unique name for a new employee.
+		result, err = s.store.db.ExecContext(r.Context(), `UPDATE employees
+			SET deleted = 1, active = 0, name = substr(name, 1, 90) || ' (deleted #' || id || ')'
+			WHERE id = ? AND deleted = 0`, id)
+	} else {
+		var req struct {
+			Active *bool `json:"active"`
+		}
+		if err := decodeJSON(w, r, &req); err != nil || req.Active == nil {
+			writeError(w, http.StatusBadRequest, "active is required")
+			return
+		}
+		result, err = s.store.db.ExecContext(r.Context(), "UPDATE employees SET active = ? WHERE id = ? AND deleted = 0", *req.Active, id)
 	}
-	if err := decodeJSON(w, r, &req); err != nil || req.Active == nil {
-		writeError(w, http.StatusBadRequest, "active is required")
-		return
-	}
-	result, err := s.store.db.ExecContext(r.Context(), "UPDATE employees SET active = ? WHERE id = ?", *req.Active, id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update employee")
 		return
@@ -508,7 +581,7 @@ func (s *server) handleEmployeeToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not generate employee token")
 		return
 	}
-	result, err := s.store.db.ExecContext(r.Context(), "UPDATE employees SET token = ? WHERE id = ?", token, id)
+	result, err := s.store.db.ExecContext(r.Context(), "UPDATE employees SET token = ? WHERE id = ? AND deleted = 0", token, id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not regenerate employee token")
 		return
@@ -522,14 +595,15 @@ func (s *server) handleEmployeeToken(w http.ResponseWriter, r *http.Request) {
 }
 
 type monthInfo struct {
-	Month  string `json:"month"`
-	Status string `json:"status"`
+	Month   string `json:"month"`
+	Status  string `json:"status"`
+	Deleted bool   `json:"deleted"`
 }
 
 func (s *server) handleMonths(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		rows, err := s.store.db.QueryContext(r.Context(), "SELECT month, status FROM months ORDER BY month")
+		rows, err := s.store.db.QueryContext(r.Context(), "SELECT month, status, deleted FROM months ORDER BY deleted, month")
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not load months")
 			return
@@ -537,7 +611,7 @@ func (s *server) handleMonths(w http.ResponseWriter, r *http.Request) {
 		months := make([]monthInfo, 0)
 		for rows.Next() {
 			var m monthInfo
-			if err := rows.Scan(&m.Month, &m.Status); err != nil {
+			if err := rows.Scan(&m.Month, &m.Status, &m.Deleted); err != nil {
 				_ = rows.Close()
 				writeError(w, http.StatusInternalServerError, "could not load months")
 				return
@@ -581,10 +655,26 @@ func (s *server) handleMonthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Status string `json:"status"`
+		Status  string `json:"status"`
+		Deleted *bool  `json:"deleted"`
 	}
-	if err := decodeJSON(w, r, &req); err != nil || (req.Status != "draft" && req.Status != "open" && req.Status != "closed") {
-		writeError(w, http.StatusBadRequest, "status must be draft, open, or closed")
+	if err := decodeJSON(w, r, &req); err != nil ||
+		(req.Deleted == nil && req.Status != "draft" && req.Status != "open" && req.Status != "closed") ||
+		(req.Deleted != nil && req.Status != "") {
+		writeError(w, http.StatusBadRequest, "either deleted or a status of draft, open, or closed is required")
+		return
+	}
+	if req.Deleted != nil {
+		result, err := s.store.db.ExecContext(r.Context(), "UPDATE months SET deleted = ? WHERE month = ?", *req.Deleted, month)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not update month")
+			return
+		}
+		if count, _ := result.RowsAffected(); count == 0 {
+			writeError(w, http.StatusNotFound, "month not found")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	tx, err := s.store.db.BeginTx(r.Context(), nil)
@@ -594,11 +684,16 @@ func (s *server) handleMonthStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	var current string
-	if err := tx.QueryRowContext(r.Context(), "SELECT status FROM months WHERE month = ?", month).Scan(&current); errors.Is(err, sql.ErrNoRows) {
+	var deleted bool
+	if err := tx.QueryRowContext(r.Context(), "SELECT status, deleted FROM months WHERE month = ?", month).Scan(&current, &deleted); errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "month not found")
 		return
 	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update month")
+		return
+	}
+	if deleted {
+		writeError(w, http.StatusConflict, "month is deleted")
 		return
 	}
 	allowed := current == req.Status ||
@@ -650,17 +745,11 @@ func (s *server) handleDisabledDay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	var exists int
-	if err := tx.QueryRowContext(r.Context(), "SELECT count(*) FROM months WHERE month = ?", month).Scan(&exists); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update disabled day")
-		return
-	}
-	if exists == 0 {
+	var status string
+	if err := tx.QueryRowContext(r.Context(), "SELECT status FROM months WHERE month = ? AND deleted = 0", month).Scan(&status); errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "month not found")
 		return
-	}
-	var status string
-	if err := tx.QueryRowContext(r.Context(), "SELECT status FROM months WHERE month = ?", month).Scan(&status); err != nil {
+	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update disabled day")
 		return
 	}
@@ -693,10 +782,12 @@ func (s *server) handleDisabledDay(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// Deleted employees are listed only when assigned in the month, so their name can still be shown.
 type overviewEmployee struct {
-	ID     int64  `json:"id"`
-	Name   string `json:"name"`
-	Active bool   `json:"active"`
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Active  bool   `json:"active"`
+	Deleted bool   `json:"deleted"`
 }
 
 func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
@@ -737,7 +828,7 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	employees := make([]overviewEmployee, 0)
-	employeeRows, err := s.store.db.QueryContext(r.Context(), `SELECT e.id, e.name, e.active
+	employeeRows, err := s.store.db.QueryContext(r.Context(), `SELECT e.id, e.name, e.active, e.deleted
 		FROM employees e
 		WHERE e.active = 1 OR EXISTS (
 			SELECT 1 FROM assignments a WHERE a.month = ? AND a.employee_id = e.id
@@ -749,7 +840,7 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	for employeeRows.Next() {
 		var e overviewEmployee
-		if err := employeeRows.Scan(&e.ID, &e.Name, &e.Active); err != nil {
+		if err := employeeRows.Scan(&e.ID, &e.Name, &e.Active, &e.Deleted); err != nil {
 			_ = employeeRows.Close()
 			writeError(w, http.StatusInternalServerError, "could not load employees")
 			return
@@ -824,30 +915,27 @@ func (s *server) handleAssignments(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodPut)
 		return
 	}
+	// employee_id 0 removes the assignment of the day.
 	var req struct {
-		Assignments map[string]int64 `json:"assignments"`
+		Day        string `json:"day"`
+		EmployeeID *int64 `json:"employee_id"`
 	}
-	if err := decodeJSON(w, r, &req); err != nil || req.Assignments == nil {
-		writeError(w, http.StatusBadRequest, "assignments must be an object")
+	if err := decodeJSON(w, r, &req); err != nil || !validDay(req.Day, month) || req.EmployeeID == nil || *req.EmployeeID < 0 {
+		writeError(w, http.StatusBadRequest, "a day of the month and an employee_id are required")
 		return
 	}
+	id := *req.EmployeeID
 	tx, err := s.store.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update assignments")
 		return
 	}
 	defer tx.Rollback()
-	var exists int
-	if err := tx.QueryRowContext(r.Context(), "SELECT count(*) FROM months WHERE month = ?", month).Scan(&exists); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update assignments")
-		return
-	}
-	if exists == 0 {
+	var status string
+	if err := tx.QueryRowContext(r.Context(), "SELECT status FROM months WHERE month = ? AND deleted = 0", month).Scan(&status); errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "month not found")
 		return
-	}
-	var status string
-	if err := tx.QueryRowContext(r.Context(), "SELECT status FROM months WHERE month = ?", month).Scan(&status); err != nil {
+	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update assignments")
 		return
 	}
@@ -855,34 +943,11 @@ func (s *server) handleAssignments(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "assignments can only be changed in closed months")
 		return
 	}
-	current := make(map[string]int64)
-	currentRows, err := tx.QueryContext(r.Context(), "SELECT day, employee_id FROM assignments WHERE month = ?", month)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update assignments")
-		return
-	}
-	for currentRows.Next() {
-		var day string
-		var id int64
-		if err := currentRows.Scan(&day, &id); err != nil {
-			_ = currentRows.Close()
-			writeError(w, http.StatusInternalServerError, "could not update assignments")
-			return
-		}
-		current[day] = id
-	}
-	if err := closeRows(currentRows); err != nil {
-		writeError(w, http.StatusInternalServerError, "could not update assignments")
-		return
-	}
-	desired := make(map[string]int64, len(req.Assignments)+len(current))
-	for day, id := range req.Assignments {
-		if id < 1 || !validDay(day, month) {
-			writeError(w, http.StatusBadRequest, "assignment dates and employee ids must be valid")
-			return
-		}
+	if id == 0 {
+		_, err = tx.ExecContext(r.Context(), "DELETE FROM assignments WHERE month = ? AND day = ?", month, req.Day)
+	} else {
 		var disabled int
-		if err := tx.QueryRowContext(r.Context(), "SELECT count(*) FROM disabled_days WHERE month = ? AND day = ?", month, day).Scan(&disabled); err != nil {
+		if err := tx.QueryRowContext(r.Context(), "SELECT count(*) FROM disabled_days WHERE month = ? AND day = ?", month, req.Day).Scan(&disabled); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not update assignments")
 			return
 		}
@@ -890,29 +955,26 @@ func (s *server) handleAssignments(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "cannot assign a disabled day")
 			return
 		}
-		var active bool
-		if err := tx.QueryRowContext(r.Context(), "SELECT active FROM employees WHERE id = ?", id).Scan(&active); errors.Is(err, sql.ErrNoRows) {
+		var active, assigned bool
+		if err := tx.QueryRowContext(r.Context(), `SELECT active, EXISTS (
+			SELECT 1 FROM assignments WHERE day = ? AND employee_id = employees.id
+		) FROM employees WHERE id = ?`, req.Day, id).Scan(&active, &assigned); errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusBadRequest, "assignment references an unknown employee")
 			return
 		} else if err != nil {
 			writeError(w, http.StatusInternalServerError, "could not update assignments")
 			return
 		}
-		if !active && current[day] != id {
+		if !active && !assigned {
 			writeError(w, http.StatusConflict, "inactive employees cannot receive new assignments")
 			return
 		}
-		desired[day] = id
+		_, err = tx.ExecContext(r.Context(), `INSERT INTO assignments(month, day, employee_id) VALUES (?, ?, ?)
+			ON CONFLICT(month, day) DO UPDATE SET employee_id = excluded.employee_id`, month, req.Day, id)
 	}
-	if _, err := tx.ExecContext(r.Context(), "DELETE FROM assignments WHERE month = ?", month); err != nil {
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update assignments")
 		return
-	}
-	for day, id := range desired {
-		if _, err := tx.ExecContext(r.Context(), "INSERT INTO assignments(month, day, employee_id) VALUES (?, ?, ?)", month, day, id); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not update assignments")
-			return
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update assignments")
@@ -939,7 +1001,7 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	employees := make([]overviewEmployee, 0)
-	employeeRows, err := s.store.db.QueryContext(r.Context(), `SELECT e.id, e.name, e.active
+	employeeRows, err := s.store.db.QueryContext(r.Context(), `SELECT e.id, e.name, e.active, e.deleted
 		FROM employees e
 		WHERE e.active = 1 OR EXISTS (
 			SELECT 1 FROM assignments a WHERE a.month = ? AND a.employee_id = e.id
@@ -952,13 +1014,15 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 	names := make(map[int64]string)
 	for employeeRows.Next() {
 		var e overviewEmployee
-		if err := employeeRows.Scan(&e.ID, &e.Name, &e.Active); err != nil {
+		if err := employeeRows.Scan(&e.ID, &e.Name, &e.Active, &e.Deleted); err != nil {
 			_ = employeeRows.Close()
 			writeError(w, http.StatusInternalServerError, "could not export month")
 			return
 		}
-		employees = append(employees, e)
 		names[e.ID] = e.Name
+		if !e.Deleted {
+			employees = append(employees, e)
+		}
 	}
 	if err := closeRows(employeeRows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not export month")
@@ -1033,11 +1097,10 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 	var body bytes.Buffer
 	body.Write([]byte{0xef, 0xbb, 0xbf})
 	csvWriter := csv.NewWriter(&body)
-	header := []string{"day"}
+	header := []string{"day", "assigned"}
 	for _, e := range employees {
 		header = append(header, csvSafe(e.Name))
 	}
-	header = append(header, "assigned")
 	if err := csvWriter.Write(header); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not export month")
 		return
@@ -1045,7 +1108,11 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 	firstDay, _ := time.Parse("2006-01", month)
 	for offset := 0; offset < firstDay.AddDate(0, 1, 0).AddDate(0, 0, -1).Day(); offset++ {
 		day := firstDay.AddDate(0, 0, offset).Format("2006-01-02")
-		record := []string{day}
+		assignedName := ""
+		if id := assignments[day]; id != 0 && !disabled[day] {
+			assignedName = names[id]
+		}
+		record := []string{day, csvSafe(assignedName)}
 		for _, e := range employees {
 			if disabled[day] {
 				record = append(record, "")
@@ -1053,11 +1120,6 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 				record = append(record, votes[day][e.ID])
 			}
 		}
-		assignedName := ""
-		if id := assignments[day]; id != 0 && !disabled[day] {
-			assignedName = names[id]
-		}
-		record = append(record, csvSafe(assignedName))
 		if err := csvWriter.Write(record); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not export month")
 			return
