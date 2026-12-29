@@ -44,7 +44,11 @@ func openStore(path string) (*store, error) {
 		if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
 			return nil, fmt.Errorf("create database directory: %w", err)
 		}
-		dsn = (&url.URL{Scheme: "file", Path: abs}).String()
+		uriPath := filepath.ToSlash(abs)
+		if volume := filepath.VolumeName(abs); len(volume) == 2 && volume[1] == ':' {
+			uriPath = "/" + uriPath
+		}
+		dsn = (&url.URL{Scheme: "file", Path: uriPath}).String()
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

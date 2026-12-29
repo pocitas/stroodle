@@ -129,6 +129,14 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+func closeRows(rows *sql.Rows) error {
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	return rows.Close()
+}
+
 func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
 }
@@ -278,7 +286,7 @@ func (s *server) handleMe(w http.ResponseWriter, r *http.Request) {
 		}
 		openMonths = append(openMonths, month)
 	}
-	if err := rows.Close(); err != nil {
+	if err := closeRows(rows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load months")
 		return
 	}
@@ -299,7 +307,7 @@ func (s *server) handleMe(w http.ResponseWriter, r *http.Request) {
 			}
 			item.DisabledDays = append(item.DisabledDays, day)
 		}
-		if err := disabledRows.Close(); err != nil {
+		if err := closeRows(disabledRows); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not load disabled days")
 			return
 		}
@@ -317,7 +325,7 @@ func (s *server) handleMe(w http.ResponseWriter, r *http.Request) {
 			}
 			item.Votes[day] = choice
 		}
-		if err := voteRows.Close(); err != nil {
+		if err := closeRows(voteRows); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not load votes")
 			return
 		}
@@ -424,7 +432,7 @@ func (s *server) handleEmployees(w http.ResponseWriter, r *http.Request) {
 			}
 			employees = append(employees, e)
 		}
-		if err := rows.Close(); err != nil {
+		if err := closeRows(rows); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not load employees")
 			return
 		}
@@ -536,7 +544,7 @@ func (s *server) handleMonths(w http.ResponseWriter, r *http.Request) {
 			}
 			months = append(months, m)
 		}
-		if err := rows.Close(); err != nil {
+		if err := closeRows(rows); err != nil {
 			writeError(w, http.StatusInternalServerError, "could not load months")
 			return
 		}
@@ -724,7 +732,7 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		disabledDays = append(disabledDays, day)
 	}
-	if err := disabledRows.Close(); err != nil {
+	if err := closeRows(disabledRows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load disabled days")
 		return
 	}
@@ -748,7 +756,7 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		employees = append(employees, e)
 	}
-	if err := employeeRows.Close(); err != nil {
+	if err := closeRows(employeeRows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load employees")
 		return
 	}
@@ -776,7 +784,7 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		votes[day][employeeID] = choice
 	}
-	if err := voteRows.Close(); err != nil {
+	if err := closeRows(voteRows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load votes")
 		return
 	}
@@ -796,7 +804,7 @@ func (s *server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		assignments[day] = employeeID
 	}
-	if err := assignmentRows.Close(); err != nil {
+	if err := closeRows(assignmentRows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not load assignments")
 		return
 	}
@@ -863,7 +871,7 @@ func (s *server) handleAssignments(w http.ResponseWriter, r *http.Request) {
 		}
 		current[day] = id
 	}
-	if err := currentRows.Close(); err != nil {
+	if err := closeRows(currentRows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update assignments")
 		return
 	}
@@ -952,7 +960,7 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 		employees = append(employees, e)
 		names[e.ID] = e.Name
 	}
-	if err := employeeRows.Close(); err != nil {
+	if err := closeRows(employeeRows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not export month")
 		return
 	}
@@ -979,7 +987,7 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 		}
 		votes[day][employeeID] = choice
 	}
-	if err := voteRows.Close(); err != nil {
+	if err := closeRows(voteRows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not export month")
 		return
 	}
@@ -999,7 +1007,7 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 		}
 		assignments[day] = id
 	}
-	if err := assignmentRows.Close(); err != nil {
+	if err := closeRows(assignmentRows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not export month")
 		return
 	}
@@ -1018,7 +1026,7 @@ func (s *server) handleExport(w http.ResponseWriter, r *http.Request) {
 		}
 		disabled[day] = true
 	}
-	if err := disabledRows.Close(); err != nil {
+	if err := closeRows(disabledRows); err != nil {
 		writeError(w, http.StatusInternalServerError, "could not export month")
 		return
 	}
